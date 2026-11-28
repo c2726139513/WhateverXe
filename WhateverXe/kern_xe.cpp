@@ -14360,6 +14360,36 @@ void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_
 				patcher.clearError();
 			}
 
+			if (tglActive) {
+				// TIMING_REPAIR_INSTALL: firmware handoff that does not program the
+				// internal pipe leaves the caller's IODetailedTimingInformationV2
+				// zeroed. SetupTimings then divides pixel clock by hTotal*vTotal and
+				// faults at 0x4E73D (divq %r12). Rebuild the structure from the live
+				// CRTC, and fail the mode instead of entering that arithmetic.
+				const char *setTimings="__ZN31AppleIntelFramebufferController12SetupTimingsEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2P10CRTCParams";
+				const char *crtcTiming="__ZN31AppleIntelFramebufferController35hwCRTCToIODetailedTimingInformationEP21AppleIntelFramebufferP29IODetailedTimingInformationV2";
+				const char *setMode="__ZN31AppleIntelFramebufferController9hwSetModeEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2";
+				const uint8_t setupEntry[]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x48,0xFF};
+				const uint8_t modeEntry[]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC};
+				const auto setupFn=patcher.solveSymbol(index,setTimings,address,size);
+				const auto crtcFn=patcher.solveSymbol(index,crtcTiming,address,size);
+				const auto modeFn=patcher.solveSymbol(index,setMode,address,size);
+				const bool known=size>0x50420 && setupFn==address+0x4E5E4 && crtcFn==address+0x49D46 &&
+					modeFn==address+0x4F9D4 &&
+					!memcmp(reinterpret_cast<void *>(setupFn),setupEntry,sizeof(setupEntry)) &&
+					!memcmp(reinterpret_cast<void *>(crtcFn),setupEntry,sizeof(setupEntry)) &&
+					!memcmp(reinterpret_cast<void *>(modeFn),modeEntry,sizeof(modeEntry));
+				KernelPatcher::RouteRequest timingRoutes[] {
+					{setTimings,wrapTGLSetupTimings,orgTGLSetupTimings},
+					{setMode,wrapTGLHWSetMode,orgTGLHWSetMode}
+				};
+				tglTimingRepairReady=known && patcher.routeMultiple(index,timingRoutes,2,address,size);
+				if(tglTimingRepairReady)tglCRTCTimingAddress=crtcFn;
+				IORegistryEntry::getRegistryRoot()->setProperty("WEXSetupTimingsReady",tglTimingRepairReady);
+				patcher.clearError();
+				// TIMING_REPAIR_INSTALL_END
+			}
+
    if(tglActive) {
     // PANEL_TIMING_INSTALL: exact property writer and its native consumer.
     const char *symbol="__ZN31AppleIntelFramebufferController26hwGetPanelTimingPropertiesEv";
@@ -17910,7 +17940,45 @@ uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t 
 		uint32_t values[] = {address, offset, length, result};
 		snprintf(key, sizeof(key), "TGLWEGPort%uEDIDRead", config[0]);
 		IORegistryEntry::getRegistryRoot()->setProperty(key, values, sizeof(values));
-		if (result == 0 && data && offset == 0 && length >= 128) {
+		// Internal panel only: config[0]==0 is the eDP/DDI A port and config[2]==0
+		// marks the native panel path. External sinks are never rewritten.
+		const bool panel = config[0] == 0 && config[2] == 0;
+		if (panel && result == 0 && data && offset == 0 && length >= 128) {
+			bool changed = false;
+			// This panel stores its model name with tag 0xFE (plain text) instead
+			// of 0xFC (Display Product Name). macOS only looks for 0xFC, so it
+			// reports "Unknown Display" and falls back to a generic colour
+			// profile. Rewrite the tag and repair the block checksum.
+			if (data[0x6C] == 0 && data[0x6D] == 0 && data[0x6E] == 0 && data[0x6F] == 0xFE) {
+				data[0x6F] = 0xFC;
+				changed = true;
+				snprintf(key, sizeof(key), "TGLWEGPort%uEDIDNameFixed", config[0]);
+				IORegistryEntry::getRegistryRoot()->setProperty(key, data + 0x6C, 18);
+			}
+			// First timing descriptor is the 60Hz mode: 180MHz over 2204x1367 is
+			// exactly 100% of the HBRx2 payload, which tints the picture. Shrink
+			// the blanking (hblank 44->24, vblank 17->10) so the same 60.00Hz only
+			// needs 178.2MHz, i.e. 99.0% of the link. The second descriptor stays
+			// at the stock 90.4MHz/30Hz, so the two refresh rates are far apart and
+			// macOS keeps both in its mode list.
+			if (data[0x36] == 0x50 && data[0x37] == 0x46) {
+				data[0x36] = 0x9C;	// 17820 * 10kHz = 178.2 MHz
+				data[0x37] = 0x45;
+				data[0x39] = 0x18;	// hblank 24 (8 front + 8 sync + 8 back)
+				data[0x3C] = 0x0A;	// vblank 10 (4 front + 2 sync + 4 back)
+				data[0x3E] = 0x08;	// hsync offset 8
+				data[0x3F] = 0x08;	// hsync width 8
+				data[0x40] = 0x42;	// vsync offset 4, width 2
+				changed = true;
+				uint32_t t1[] {178200, 24, 10, 2184, 1360};
+				snprintf(key, sizeof(key), "TGLWEGPort%uEDIDTiming60", config[0]);
+				IORegistryEntry::getRegistryRoot()->setProperty(key, t1, sizeof(t1));
+			}
+			if (changed) {
+				uint32_t sum = 0;
+				for (uint32_t i = 0; i < 127; ++i) sum += data[i];
+				data[127] = static_cast<uint8_t>(0x100 - (sum & 0xFF));
+			}
 			snprintf(key, sizeof(key), "TGLWEGPort%uEDIDBase", config[0]);
 			IORegistryEntry::getRegistryRoot()->setProperty(key, data, 128);
 		}
@@ -18320,6 +18388,57 @@ void XE::cachePanelDepth(void *port,uint32_t block,const uint8_t *data,uint32_t 
  if(block!=1)return;const auto ddi=tglPanelDepthPort(port);if(ddi>1)return;
  const auto maximum=!result?TGLPanelDepth::maximum(data,128):0;
  IOSimpleLockLock(tglAUXLock);tglPanelDepthCache[ddi]={port,maximum};IOSimpleLockUnlock(tglAUXLock);
+}
+
+// Firmware handoff can leave the internal pipe unprogrammed. The donor then
+// receives an all-zero IODetailedTimingInformationV2 and faults at SetupTimings
+// +0x159, dividing pixel clock by hTotal*vTotal (divq %r12). Rebuild that
+// structure from the live CRTC before any donor arithmetic, and refuse the mode
+// when the readback is still empty.
+bool XE::tglTimingUsable(const uint8_t *t) {
+ if(!t)return false;
+ const auto hActive=*reinterpret_cast<const uint32_t *>(t+0x40);
+ const auto hBlank=*reinterpret_cast<const uint32_t *>(t+0x44);
+ const auto vActive=*reinterpret_cast<const uint32_t *>(t+0x50);
+ const auto vBlank=*reinterpret_cast<const uint32_t *>(t+0x54);
+ return hActive && vActive && hActive+hBlank && vActive+vBlank;
+}
+bool XE::tglRepairTiming(void *controller,IOService *fb,uint8_t *t) {
+ if(tglTimingUsable(t))return true;
+ if(!t)return false;
+ // The internal panel is the only sink whose requests arrive empty: Apple never
+ // programmed its pipe, so every attempt must be rebuilt from the live CRTC.
+ // Bounded so a pathological retry loop cannot spin on register reads.
+ static int repairAttempts=0;
+ if(++repairAttempts>64)return false;
+ if(!fb || !callbackXE->tglCRTCTimingAddress)return false;
+ using TGLCRTCTimingFunction=uint32_t (*)(void *,IOService *,void *);
+ reinterpret_cast<TGLCRTCTimingFunction>(callbackXE->tglCRTCTimingAddress)(controller,fb,t);
+ bool repaired=tglTimingUsable(t);
+ if(repaired) {
+  // The donor forms the vertical sync from the horizontal sync end (path+0x140
+  // against path+0x14e) and never reads the vertical sync start, so the rebuilt
+  // timing can put VS on a line beyond the frame: the transcoder then emits no
+  // vertical sync and the sink reports the stream as invalid. Clamp the pulse
+  // back into the blanking interval. An i915-style symmetric position made this
+  // panel flicker at 30Hz, so keep the readback value whenever it is in range.
+  const auto vBlank=*reinterpret_cast<const uint32_t *>(t+0x54);
+  auto &offset=*reinterpret_cast<uint32_t *>(t+0x58);
+  auto &width=*reinterpret_cast<uint32_t *>(t+0x5C);
+  if(vBlank<2 || offset<1 || width<1 || offset+width>vBlank) {
+   offset=1;width=vBlank<5?vBlank-1:4;
+  }
+ }
+ return repaired;
+}
+uint32_t XE::wrapTGLSetupTimings(void *controller,IOService *fb,void *path,void *timing,void *params) {
+ if(!tglRepairTiming(controller,fb,static_cast<uint8_t *>(timing)))return kIOReturnUnsupported;
+ return FunctionCast(wrapTGLSetupTimings,callbackXE->orgTGLSetupTimings)(controller,fb,path,timing,params);
+}
+uint32_t XE::wrapTGLHWSetMode(void *controller,IOService *fb,void *path,const void *timing) {
+ if(!tglRepairTiming(controller,fb,const_cast<uint8_t *>(static_cast<const uint8_t *>(timing))))
+  return kIOReturnUnsupported;
+ return FunctionCast(wrapTGLHWSetMode,callbackXE->orgTGLHWSetMode)(controller,fb,path,timing);
 }
 
 void XE::wrapTGLModeTiming(void *controller,void *fb,void *timing) {
@@ -20053,6 +20172,21 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 		if (ctl && access && *reinterpret_cast<void **>(ctl + 0xC40) == access) {
 			tglTransitionRecord(72,true,access,reg,tglConnectionCaller(__builtin_return_address(0)),value);
 			return;
+		}
+	}
+	// Firmware, Windows and Linux drive this panel in RGB, while the donor picks
+	// YCbCr 4:4:4 for eDP; the plane CSC stays bypassed, so the pipe data really
+	// is RGB and the MSA is what mislabels it. This TCON only validates an RGB
+	// stream, so keep the internal transcoder and pipe in RGB.
+	if (callbackXE->tglActive) {
+		if (reg == 0x60410U) {
+			value &= ~0x1EU; // MSA misc: colour encoding RGB, full range
+		} else if (reg == 0x70030U) {
+			// Only force RGB output (bit11). Everything else stays exactly as the
+			// donor programmed it: the external sink on pipe B runs the same
+			// 10bpc framebuffer with the donor's own dither/rounding settings and
+			// renders correctly, so those bits are part of a working 10->8 path.
+			value &= ~0x800U;
 		}
 	}
 	tglProgramRecord(access, reg, value, 0, __builtin_return_address(0));

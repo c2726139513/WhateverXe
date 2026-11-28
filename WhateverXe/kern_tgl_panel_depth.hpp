@@ -19,7 +19,15 @@ struct TGLPanelDepth {
   // IODetailedTimingInformationV2 uses single-bit selections, not bit counts.
   // Keep unknown/multibit requests and non-RGB timings with the donor.
   const uint16_t bits[]={6,8,10,12,16};
-  if(encoding!=1 || !maximum)return requested;
+  if(!maximum)return requested;
+  // An unspecified request (0) is not a depth: leaving it there makes the donor
+  // program the DDI with zero bits per colour, which scans out black. Fall back
+  // to the highest depth the sink advertises.
+  if(!requested) {
+   for(int j=4;j>=0;--j)if(bits[j]<=maximum)return 1U<<j;
+   return requested;
+  }
+  if(encoding!=1)return requested;
   for(unsigned i=0;i<5;++i)if(requested==(1U<<i)) {
    if(bits[i]<=maximum)return requested;
    for(int j=int(i)-1;j>=0;--j)if(bits[j]<=maximum)return 1U<<j;

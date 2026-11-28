@@ -530,6 +530,13 @@ private:
 	mach_vm_address_t orgTGLScanoutAllocate {}, orgTGLScanoutSetup {}, orgTGLPlaneUpdate {}, orgTGLAperture {};
 	mach_vm_address_t orgTGLPlaneSetup {}, orgTGLColorMode {}, orgTGLPixelInfo {};
 	mach_vm_address_t orgTGLModeTiming {};
+	mach_vm_address_t orgTGLSetupTimings {},orgTGLHWSetMode {};
+	mach_vm_address_t tglCRTCTimingAddress {};
+	bool tglTimingRepairReady {false};
+	static bool tglTimingUsable(const uint8_t *);
+	static bool tglRepairTiming(void *,IOService *,uint8_t *);
+	static uint32_t wrapTGLSetupTimings(void *,IOService *,void *,void *,void *);
+	static uint32_t wrapTGLHWSetMode(void *,IOService *,void *,const void *);
 	bool tglPanelDepthReady {false};
  bool display13PanelPWMReady {},display13PanelPowerReady {},display13PanelProbeReady {};
  mach_vm_address_t orgDisplay13PanelPower {};
