@@ -535,6 +535,9 @@ private:
 	bool tglTimingRepairReady {false};
 	static bool tglTimingUsable(const uint8_t *);
 	static bool tglRepairTiming(void *,IOService *,uint8_t *);
+	static bool tglInternalTiming(const void *);
+	static void tglResetEDPLink(void *,void *,void *);
+	static void tglPrepareInternalModeSet(void *,void *,void *,const void *);
 	static uint32_t wrapTGLSetupTimings(void *,IOService *,void *,void *,void *);
 	static uint32_t wrapTGLHWSetMode(void *,IOService *,void *,const void *);
 	bool tglPanelDepthReady {false};

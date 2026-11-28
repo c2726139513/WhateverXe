@@ -17929,6 +17929,9 @@ uint32_t XE::wrapTGLRunAUX(void *port, uint32_t command, uint32_t *packet, uint3
 	return result;
 }
 
+// Active size of the internal panel, taken from its first EDID descriptor. Used
+// to tell the panel's timings apart from the external sink's on later mode sets.
+static uint32_t tglPanelActiveWidth,tglPanelActiveHeight;
 uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t *data, uint32_t length) {
 	tglAUXRecord(port, 4, false, 0, address, offset);
 	const auto result = FunctionCast(wrapTGLEDID, callbackXE->orgTGLEDID)(port, address, offset, data, length);
@@ -17944,6 +17947,8 @@ uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t 
 		// marks the native panel path. External sinks are never rewritten.
 		const bool panel = config[0] == 0 && config[2] == 0;
 		if (panel && result == 0 && data && offset == 0 && length >= 128) {
+			tglPanelActiveWidth = data[0x38] | (static_cast<uint32_t>(data[0x3A] & 0xF0) << 4);
+			tglPanelActiveHeight = data[0x3B] | (static_cast<uint32_t>(data[0x3D] & 0xF0) << 4);
 			bool changed = false;
 			// This panel stores its model name with tag 0xFE (plain text) instead
 			// of 0xFC (Display Product Name). macOS only looks for 0xFC, so it
@@ -18431,6 +18436,41 @@ bool XE::tglRepairTiming(void *controller,IOService *fb,uint8_t *t) {
  }
  return repaired;
 }
+// Number of completed internal-panel mode sets. The first one runs from a cold
+// pipe; every later one (system wake, refresh change) reprograms a link that is
+// still marked enabled.
+static uint32_t tglPanelModeSets;
+static uint64_t tglPanelResetStamp;
+bool XE::tglInternalTiming(const void *t) {
+ if(!t || !tglPanelActiveWidth || !tglPanelActiveHeight)return false;
+ const auto h=*reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(t)+0x40);
+ const auto v=*reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(t)+0x50);
+ return h==tglPanelActiveWidth && v==tglPanelActiveHeight;
+}
+// Sleep drops the panel side of the link while the donor keeps the DDI enabled:
+// TRANS_DDI_FUNC_CTL, TRANS_CLK_SEL, DDI_BUF_CTL and DP_TP_CTL still hold their
+// pre-sleep values, so the wake-time reprogram never restarts the transmitter
+// and clock recovery fails ("Phase 1 of link training failed", then
+// "Hardware mode set failed, err = 0xe00002bc"). The pipe stays dark until a
+// refresh change forces a real mode change, because only a mode change makes
+// the donor tear the link down first. Run that same teardown through the
+// donor's own disableDisplay instead of writing the four registers by hand:
+// it owns the power, ordering and waits, and preserves the path for the
+// hwSetMode that follows.
+void XE::tglResetEDPLink(void *controller,void *fb,void *path) {
+ auto s=callbackXE;
+ if(!controller || !fb || !path || !s->orgTGLDisableDisplay)return;
+ uint64_t now;clock_get_uptime(&now);
+ if(tglPanelResetStamp && now-tglPanelResetStamp<100000000ULL)return; // one per modeset
+ tglPanelResetStamp=now;
+ wrapTGLDisableDisplay(controller,fb,path,0);
+ tglTransitionRecord(88,true,path,0x60400,0,0x00040300);
+}
+void XE::tglPrepareInternalModeSet(void *controller,void *fb,void *path,const void *timing) {
+ // A cold pipe is already down; only a reprogram of an active one needs it.
+ if(!tglPanelModeSets || !tglInternalTiming(timing))return;
+ tglResetEDPLink(controller,fb,path);
+}
 uint32_t XE::wrapTGLSetupTimings(void *controller,IOService *fb,void *path,void *timing,void *params) {
  if(!tglRepairTiming(controller,fb,static_cast<uint8_t *>(timing)))return kIOReturnUnsupported;
  return FunctionCast(wrapTGLSetupTimings,callbackXE->orgTGLSetupTimings)(controller,fb,path,timing,params);
@@ -18438,7 +18478,10 @@ uint32_t XE::wrapTGLSetupTimings(void *controller,IOService *fb,void *path,void 
 uint32_t XE::wrapTGLHWSetMode(void *controller,IOService *fb,void *path,const void *timing) {
  if(!tglRepairTiming(controller,fb,const_cast<uint8_t *>(static_cast<const uint8_t *>(timing))))
   return kIOReturnUnsupported;
- return FunctionCast(wrapTGLHWSetMode,callbackXE->orgTGLHWSetMode)(controller,fb,path,timing);
+ tglPrepareInternalModeSet(controller,fb,path,timing);
+ const auto result=FunctionCast(wrapTGLHWSetMode,callbackXE->orgTGLHWSetMode)(controller,fb,path,timing);
+ if(result==kIOReturnSuccess && tglInternalTiming(timing))++tglPanelModeSets;
+ return result;
 }
 
 void XE::wrapTGLModeTiming(void *controller,void *fb,void *timing) {
